@@ -4,11 +4,18 @@
 #include <linux/bitfield.h>
 #include <linux/delay.h>
 #include <linux/iopoll.h>
+#include <linux/module.h>
 #include <linux/workqueue.h>
 
 #include "airoha-xpon-private.h"
 #include "airoha-xpon-omci.h"
 #include "airoha-xpon-xgpon.h"
+
+static bool xgpon_stock_bwmap;
+module_param(xgpon_stock_bwmap, bool, 0444);
+MODULE_PARM_DESC(
+	xgpon_stock_bwmap,
+	"Use stock AN7583 XG-PON BWmap check control 0x00820000 (default: preserve inherited value)");
 
 static void airoha_xpon_xgpon_release_mac_interfaces(struct airoha_xpon *xpon)
 {
@@ -415,6 +422,9 @@ static int airoha_xpon_xgpon_start_control(struct airoha_xpon *xpon)
 	airoha_xpon_xgpon_counters_start(xpon);
 	airoha_xpon_xgpon_release_mac_interfaces(xpon);
 	airoha_xgpon_write(xpon, AIROHA_XGPON_US_PROF_VLD, 0);
+	if (xgpon_stock_bwmap)
+		airoha_xgpon_write(xpon, AIROHA_XGPON_DBG_BWM_CHK_CTRL,
+		                   AIROHA_XGPON_BWM_CHK_CTRL_STOCK);
 	airoha_xgpon_update_bits(xpon, AIROHA_XGPON_RSP_TIME,
 	                         AIROHA_XGPON_RESPONSE_TIME_MASK, 0x551);
 	airoha_xgpon_update_bits(xpon, AIROHA_XGPON_O23_O4_PLOAMU_CTRL,
