@@ -247,6 +247,27 @@ irqreturn_t airoha_xpon_xgpon_phy_irq(struct airoha_xpon *xpon)
 	return IRQ_HANDLED;
 }
 
+static unsigned int rx_mbi_threshold;
+module_param(rx_mbi_threshold, uint, 0444);
+MODULE_PARM_DESC(rx_mbi_threshold, "RX MBI overruns per 10 seconds for MAC recovery (0 disables)");
+
+static void airoha_xpon_count_mbi_overrun(struct airoha_xpon *xpon)
+{
+	unsigned long now = jiffies;
+
+	/* The first overrun starts a ten-second window shared by both FIFO flags. */
+	if (!xpon->mbi_overrun_in_window ||
+	    now - xpon->mbi_overrun_window >= 10 * HZ) {
+		xpon->mbi_overrun_window = now;
+		xpon->mbi_overrun_in_window = 0;
+	}
+
+	/* Equality schedules one restart per window, even during an IRQ storm. */
+	if (++xpon->mbi_overrun_in_window == rx_mbi_threshold)
+		atomic_cmpxchg(&xpon->mac_restart_pending, 0,
+		               AIROHA_XPON_RESTART_MBI_OVERRUN);
+}
+
 irqreturn_t airoha_xpon_xgpon_irq(struct airoha_xpon *xpon)
 {
 	u32 enabled, events, status;
@@ -316,6 +337,10 @@ irqreturn_t airoha_xpon_xgpon_irq(struct airoha_xpon *xpon)
 			atomic_set(&xpon->tx_resync_pending, 1);
 			mod_delayed_work(system_wq, &xpon->link_work, 0);
 		}
+
+		if (rx_mbi_threshold &&
+		    (fifo_error & AIROHA_XGPON_FIFO_ERR_RX_MBI_OVERRUN_MASK))
+			airoha_xpon_count_mbi_overrun(xpon);
 	}
 
 	if ((events & AIROHA_XGPON_INT_PLOAMD_RECV) &&

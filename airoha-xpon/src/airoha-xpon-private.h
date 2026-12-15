@@ -254,6 +254,11 @@ struct airoha_xpon_data_path_state {
 	bool configured;
 };
 
+enum airoha_xpon_restart_reason {
+	AIROHA_XPON_RESTART_DEACTIVATE = 1,
+	AIROHA_XPON_RESTART_MBI_OVERRUN,
+};
+
 struct airoha_xpon {
 	struct device *dev;
 	struct dentry *debug_dir;
@@ -283,6 +288,8 @@ struct airoha_xpon {
 	enum airoha_xpon_lifecycle lifecycle;
 	int last_start_error;
 	unsigned long no_sync_since;
+	unsigned long mbi_overrun_window;
+	unsigned int mbi_overrun_in_window;
 	int mac_irq;
 	int phy_irq;
 	atomic_t phy_events;
@@ -328,6 +335,7 @@ struct airoha_xpon {
  * Every fifth recovery from attempt 2 also resets SCU; others reset PMA.
  */
 #define AIROHA_XPON_FULL_REINIT_PERIOD 5
+
 
 static inline u32 airoha_xgpon_read(struct airoha_xpon *xpon, u32 reg)
 {

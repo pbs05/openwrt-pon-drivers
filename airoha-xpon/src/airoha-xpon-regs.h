@@ -96,6 +96,10 @@
 /* FIFO_ERR_STS[8:7] are W1C; one IRQ can represent multiple MBI RX overruns. */
 #define AIROHA_XGPON_FIFO_ERR_RX_MBI_HEADER_OVERRUN  BIT(7)
 #define AIROHA_XGPON_FIFO_ERR_RX_MBI_PAYLOAD_OVERRUN BIT(8)
+#define AIROHA_XGPON_FIFO_ERR_RX_MBI_OVERRUN_MASK    \
+	(AIROHA_XGPON_FIFO_ERR_RX_MBI_HEADER_OVERRUN | \
+	 AIROHA_XGPON_FIFO_ERR_RX_MBI_PAYLOAD_OVERRUN)
+
 
 /* MBI connects GDM/CDM; MPI connects the digital PON PHY. Their done bits
  * confirm the respective stop requests.

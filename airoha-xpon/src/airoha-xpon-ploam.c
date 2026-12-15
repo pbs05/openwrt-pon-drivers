@@ -1039,7 +1039,8 @@ static int airoha_xpon_handle_ploamd(struct airoha_xpon *xpon,
 			/* PLAIN_RESET preserves PHY sync; link_work resets the MAC after
 			 * releasing ploam_lock.
 			 */
-			atomic_set(&xpon->mac_restart_pending, 1);
+			atomic_set(&xpon->mac_restart_pending,
+			           AIROHA_XPON_RESTART_DEACTIVATE);
 			ret = 0;
 		}
 		break;
