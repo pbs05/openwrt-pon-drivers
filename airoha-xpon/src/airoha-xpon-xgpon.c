@@ -292,6 +292,8 @@ irqreturn_t airoha_xpon_xgpon_irq(struct airoha_xpon *xpon)
 			xpon->stats.rx_mbi_header_overrun_irq_count++;
 		if (fifo_error & AIROHA_XGPON_FIFO_ERR_RX_MBI_PAYLOAD_OVERRUN)
 			xpon->stats.rx_mbi_payload_overrun_irq_count++;
+		if (bwm_check & AIROHA_XGPON_BWM_CHK_ERR)
+			xpon->stats.bwm_check_error_count++;
 
 		airoha_xgpon_write(xpon, AIROHA_XGPON_FIFO_ERR_STS, U32_MAX);
 		airoha_xgpon_write(xpon, AIROHA_XGPON_TX_ERR_STS, U32_MAX);
@@ -308,6 +310,35 @@ irqreturn_t airoha_xpon_xgpon_irq(struct airoha_xpon *xpon)
 			xpon->stats.tx_late_error_count++;
 			atomic_set(&xpon->tx_resync_pending, 1);
 			mod_delayed_work(system_wq, &xpon->link_work, 0);
+		}
+
+		/* Stock Airoha SDK escalates persistent MBI RX overruns into a
+		 * gpon_sw_resync() instead of endlessly clearing W1C bits.  Do the
+		 * same here, but rate-limit it to one resync per time window and
+		 * only after a sustained burst, so the benign ~1 Hz single-overrun
+		 * pattern seen on healthy links does not cause needless retrains.
+		 */
+		if (fifo_error & AIROHA_XGPON_FIFO_ERR_RX_MBI_OVERRUN_MASK) {
+			if (time_before(jiffies, xpon->mbi_overrun_window))
+				xpon->mbi_overrun_in_window++;
+			else
+				xpon->mbi_overrun_in_window = 1;
+
+			if (xpon->mbi_overrun_in_window >=
+			    AIROHA_XPON_MBI_OVERRUN_THRESHOLD) {
+				xpon->mbi_overrun_window =
+					jiffies + msecs_to_jiffies(
+						AIROHA_XPON_MBI_OVERRUN_WINDOW_MS);
+				xpon->mbi_overrun_in_window = 0;
+				xpon->stats.rx_mbi_overrun_recovery_count++;
+				dev_warn_ratelimited(
+					xpon->dev,
+					"MBI RX FIFO overrun burst (%u/%lu ms); scheduling TX resync\n",
+					AIROHA_XPON_MBI_OVERRUN_THRESHOLD,
+					AIROHA_XPON_MBI_OVERRUN_WINDOW_MS / 1000);
+				atomic_set(&xpon->tx_resync_pending, 1);
+				mod_delayed_work(system_wq, &xpon->link_work, 0);
+			}
 		}
 	}
 
