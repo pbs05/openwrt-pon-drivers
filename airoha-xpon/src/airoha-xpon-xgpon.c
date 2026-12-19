@@ -450,8 +450,11 @@ static int airoha_xpon_xgpon_start_control(struct airoha_xpon *xpon)
 	if (xgpon_stock_bwmap && xpon->active_mode == AIROHA_XPON_MODE_XGPON)
 		airoha_xgpon_write(xpon, AIROHA_XGPON_DBG_BWM_CHK_CTRL,
 		                   AIROHA_XGPON_BWM_CHK_CTRL_STOCK);
-	airoha_xgpon_update_bits(xpon, AIROHA_XGPON_RSP_TIME,
-	                         AIROHA_XGPON_RESPONSE_TIME_MASK, 0x551);
+	airoha_xgpon_update_bits(
+		xpon, AIROHA_XGPON_RSP_TIME, AIROHA_XGPON_RESPONSE_TIME_MASK,
+		xpon->active_mode == AIROHA_XPON_MODE_XGSPON ?
+			AIROHA_XGPON_RESPONSE_TIME_XGSPON :
+			AIROHA_XGPON_RESPONSE_TIME_XGPON);
 	airoha_xgpon_update_bits(xpon, AIROHA_XGPON_O23_O4_PLOAMU_CTRL,
 	                         AIROHA_XGPON_O23_O4_SOFTWARE_REPLY, 0);
 	airoha_xgpon_update_bits(xpon, AIROHA_XGPON_DBG_CAP_SETTING,
