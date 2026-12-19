@@ -110,8 +110,8 @@ static int bosa_load_calibration(struct airoha_paged_bosa *bosa)
 	struct device *dev = &bosa->client->dev;
 	struct nvmem_cell *cell;
 	u8 *data;
-	u32 header_crc, payload_crc, payload_length;
-	u16 header_size, version;
+	u32 header_crc, payload_crc, payload_length, seed;
+	u32 header_size;
 	size_t cell_size;
 	int ret = 0;
 
@@ -121,27 +121,53 @@ static int bosa_load_calibration(struct airoha_paged_bosa *bosa)
 	data = nvmem_cell_read(cell, &cell_size);
 	if (IS_ERR(data))
 		return PTR_ERR(data);
-	if (cell_size < AIROHA_BOSA_CAL_HEADER_SIZE ||
-	    memcmp(data, AIROHA_BOSA_CAL_MAGIC, 8)) {
+	if (cell_size < AIROHA_BOSA_CAL_HEADER_SIZE) {
 		ret = -EINVAL;
 		goto out;
 	}
-	version = get_unaligned_le16(data + 0x08);
-	header_size = get_unaligned_le16(data + 0x0a);
-	bosa->calibration_id = get_unaligned_le32(data + 0x0c);
-	payload_length = get_unaligned_le32(data + 0x14);
+
+	/* Both containers keep the native register image at offset 0x80.
+	 * FiberHome starts both CRC accumulators at zero and stores the chip
+	 * ID at 0x30. APONCAL uses a normalized model ID and an all-ones seed.
+	 */
+	if (!memcmp(data, AIROHA_BOSA_CAL_MAGIC, 8)) {
+		if (get_unaligned_le16(data + 8) != AIROHA_BOSA_CAL_VERSION ||
+		    get_unaligned_le32(data + 0x10) != AIROHA_BOSA_CAL_NATIVE) {
+			ret = -EINVAL;
+			goto out;
+		}
+		seed = ~0U;
+		header_size = get_unaligned_le16(data + 0x0a);
+		bosa->calibration_id = get_unaligned_le32(data + 0x0c);
+		payload_length = get_unaligned_le32(data + 0x14);
+		payload_crc = get_unaligned_le32(data + 0x18);
+	} else if (!memcmp(data, "fiberhomebdbob", 14)) {
+		seed = 0;
+		header_size = get_unaligned_le32(data + 0x78);
+		payload_length = get_unaligned_le32(data + 0x70);
+		payload_crc = get_unaligned_le32(data + 0x74);
+		switch (data[0x30]) {
+		case 0:
+		case 0x28:
+			bosa->calibration_id = AIROHA_BOSA_CAL_GN28L95;
+			break;
+		case 0x2e:
+			bosa->calibration_id = AIROHA_BOSA_CAL_UX3363;
+			break;
+		default:
+			ret = -ENODEV;
+			goto out;
+		}
+	} else {
+		ret = -EINVAL;
+		goto out;
+	}
+
 	header_crc = get_unaligned_le32(data + 0x7c);
-	if (version != AIROHA_BOSA_CAL_VERSION ||
-	    header_size != AIROHA_BOSA_CAL_HEADER_SIZE ||
-	    get_unaligned_le32(data + 0x10) != AIROHA_BOSA_CAL_NATIVE ||
-	    payload_length > cell_size - header_size ||
-	    (crc32_le(~0U, data, 0x7c) ^ ~0U) != header_crc) {
-		ret = -EINVAL;
-		goto out;
-	}
-	payload_crc = get_unaligned_le32(data + 0x18);
-	if ((crc32_le(~0U, data + header_size, payload_length) ^ ~0U) !=
-	    payload_crc) {
+	if (header_size != AIROHA_BOSA_CAL_HEADER_SIZE ||
+	    payload_length != 0x780 || payload_length > cell_size - header_size ||
+	    (crc32_le(seed, data, 0x7c) ^ ~0U) != header_crc ||
+	    (crc32_le(seed, data + header_size, payload_length) ^ ~0U) != payload_crc) {
 		ret = -EBADMSG;
 		goto out;
 	}

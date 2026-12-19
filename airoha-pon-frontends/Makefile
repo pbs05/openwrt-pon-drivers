@@ -5,7 +5,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=airoha-pon-frontends
-PKG_RELEASE:=13
+PKG_RELEASE:=14
 PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk
@@ -45,7 +45,7 @@ endef
 define KernelPackage/airoha-paged-bosa
   SUBMENU:=Network Devices
   TITLE:=GN28L95 and UX3363 PON frontends
-  DEPENDS:=@TARGET_airoha_an7581 +kmod-airoha-pon-frontend
+  DEPENDS:=@(TARGET_airoha_an7581||TARGET_airoha_an7583) +kmod-airoha-pon-frontend
   FILES:=$(PKG_BUILD_DIR)/airoha-paged-bosa.ko
   AUTOLOAD:=$(call AutoProbe,airoha-paged-bosa)
 endef
