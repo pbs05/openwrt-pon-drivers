@@ -165,6 +165,11 @@
  * cold module is occasionally dark even though the optics reports no fault.
  */
 #define AIROHA_EPON_DISCOVERY_SILENT_REQUESTS 3
+static unsigned int silent_reset_threshold = 30;
+module_param(silent_reset_threshold, uint, 0644);
+MODULE_PARM_DESC(silent_reset_threshold,
+		 "Unanswered EPON Register Requests before burst recovery without MPCP timeout (0=disable)");
+
 /*
  * A registered ONU that misses this many consecutive MPCP grants is not being
  * outvoted by the OLT: its burst engine stopped reaching the fibre. The EN7572
@@ -947,6 +952,21 @@ irqreturn_t airoha_xpon_epon_irq(struct airoha_xpon *xpon)
 			xpon->dev,
 			"EPON Register Request completed: requests=%d\n",
 			atomic_read(&xpon->epon.register_request_count));
+		if (silent_reset_threshold > 0 &&
+		    xpon->epon.mpcp_state != AIROHA_EPON_MPCP_DENIED &&
+		    xpon->epon.mpcp_state != AIROHA_EPON_MPCP_REGISTERED &&
+		    READ_ONCE(xpon->epon.requests_since_message) >= silent_reset_threshold) {
+			unsigned int silent =
+				READ_ONCE(xpon->epon.requests_since_message);
+
+			WRITE_ONCE(xpon->epon.requests_since_message, 0);
+			dev_warn(
+				xpon->dev,
+				"EPON discovery silent: %u unanswered Register Requests without MPCP timeout; scheduling burst recovery\n",
+				silent);
+			xpon->epon.frontend_reset_pending = true;
+			mod_delayed_work(system_wq, &xpon->link_work, 0);
+		}
 	}
 	if (events & AIROHA_EPON_INT_LLID0_REGISTER)
 		airoha_xpon_epon_handle_register(xpon);
