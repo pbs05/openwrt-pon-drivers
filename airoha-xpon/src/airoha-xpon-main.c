@@ -251,6 +251,7 @@ static void airoha_xpon_controller_stop(void *priv)
 	/* Workers drain outside state_lock so their exit path can acquire it. */
 	cancel_work_sync(&xpon->start_work);
 	cancel_delayed_work_sync(&xpon->link_work);
+	cancel_delayed_work_sync(&xpon->mcast_work);
 
 	/* Mask IRQs again after workers that may have changed enable bits. */
 	if (epon)
@@ -595,12 +596,15 @@ static int airoha_xpon_probe(struct platform_device *pdev)
 	INIT_LIST_HEAD(&xpon->netlink_node);
 	INIT_WORK(&xpon->start_work, airoha_xpon_start_work);
 	INIT_DELAYED_WORK(&xpon->link_work, airoha_xpon_link_work);
+	INIT_DELAYED_WORK(&xpon->mcast_work, airoha_xpon_mcast_work);
 	atomic_set(&xpon->phy_events, 0);
 	atomic_set(&xpon->mac_restart_pending, 0);
 	atomic_set(&xpon->tx_resync_pending, 0);
 	atomic_set(&xpon->data_path_retry_pending, 0);
 	atomic_set(&xpon->epon.discovery_gate_count, 0);
 	atomic_set(&xpon->epon.register_request_count, 0);
+	xpon->data_path.multicast_gem_mode =
+		airoha_xpon_default_mcast_gem_mode();
 	xpon->lifecycle = AIROHA_XPON_STOPPED;
 	ret = airoha_xpon_mode_get_default(dev, &xpon->configured_mode);
 	if (ret)
