@@ -335,6 +335,55 @@ static ssize_t service_ready_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(service_ready);
 
+static ssize_t multicast_gem_rx_show(struct device *dev,
+                                     struct device_attribute *attr, char *buf)
+{
+	struct airoha_xpon *xpon = dev_get_drvdata(dev);
+	u8 mode;
+
+	mutex_lock(&xpon->state_lock);
+	mode = xpon->data_path.multicast_gem_mode;
+	mutex_unlock(&xpon->state_lock);
+
+	return sysfs_emit(buf, "%s\n", airoha_xpon_mcast_gem_mode_name(mode));
+}
+
+static ssize_t multicast_gem_rx_store(struct device *dev,
+                                      struct device_attribute *attr,
+                                      const char *buf, size_t count)
+{
+	struct airoha_xpon *xpon = dev_get_drvdata(dev);
+	u8 mode;
+	int ret;
+
+	if (sysfs_streq(buf, "off") || sysfs_streq(buf, "0") ||
+	    sysfs_streq(buf, "no") || sysfs_streq(buf, "false"))
+		mode = AIROHA_XPON_MCAST_GEM_OFF;
+	else if (sysfs_streq(buf, "on") || sysfs_streq(buf, "1") ||
+	         sysfs_streq(buf, "yes") || sysfs_streq(buf, "true"))
+		mode = AIROHA_XPON_MCAST_GEM_ON;
+	else if (sysfs_streq(buf, "auto") || sysfs_streq(buf, "2") ||
+	         sysfs_streq(buf, "default"))
+		mode = AIROHA_XPON_MCAST_GEM_AUTO;
+	else
+		return -EINVAL;
+
+	ret = airoha_xpon_set_multicast_gem_mode(xpon, mode);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(multicast_gem_rx);
+
+static ssize_t multicast_gem_active_show(struct device *dev,
+                                         struct device_attribute *attr,
+                                         char *buf)
+{
+	struct airoha_xpon *xpon = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n",
+	                  READ_ONCE(xpon->data_path.multicast_gem_active));
+}
+static DEVICE_ATTR_RO(multicast_gem_active);
+
 static struct attribute *airoha_xpon_attrs[] = {
 	&dev_attr_serial_number.attr,
 	&dev_attr_active_serial_number.attr,
@@ -342,6 +391,8 @@ static struct attribute *airoha_xpon_attrs[] = {
 	&dev_attr_omci_msk.attr,
 	&dev_attr_data_path.attr,
 	&dev_attr_service_ready.attr,
+	&dev_attr_multicast_gem_rx.attr,
+	&dev_attr_multicast_gem_active.attr,
 	NULL,
 };
 static const struct attribute_group airoha_xpon_group = {

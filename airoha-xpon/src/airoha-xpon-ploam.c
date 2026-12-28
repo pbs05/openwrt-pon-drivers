@@ -2,13 +2,47 @@
 #include <linux/airoha-eth.h>
 #include <linux/delay.h>
 #include <linux/iopoll.h>
+#include <linux/jiffies.h>
+#include <linux/module.h>
 #include <linux/netdevice.h>
 #include <linux/random.h>
 #include <linux/overflow.h>
 #include <linux/unaligned.h>
 
+#include "airoha-xpon-epon.h"
 #include "airoha-xpon-omci.h"
 #include "airoha-xpon-private.h"
+
+static int multicast_gem_rx = AIROHA_XPON_MCAST_GEM_AUTO;
+module_param(multicast_gem_rx, int, 0644);
+MODULE_PARM_DESC(
+	multicast_gem_rx,
+	"XG-PON shared downstream multicast GEM RX gate (0=off, 1=on, 2=auto [default])");
+
+const char *airoha_xpon_mcast_gem_mode_name(u8 mode)
+{
+	switch (mode) {
+	case AIROHA_XPON_MCAST_GEM_OFF:
+		return "off";
+	case AIROHA_XPON_MCAST_GEM_ON:
+		return "on";
+	case AIROHA_XPON_MCAST_GEM_AUTO:
+		return "auto";
+	default:
+		return "invalid";
+	}
+}
+
+u8 airoha_xpon_default_mcast_gem_mode(void)
+{
+	int mode = READ_ONCE(multicast_gem_rx);
+
+	if (mode <= AIROHA_XPON_MCAST_GEM_OFF)
+		return AIROHA_XPON_MCAST_GEM_OFF;
+	if (mode == AIROHA_XPON_MCAST_GEM_ON)
+		return AIROHA_XPON_MCAST_GEM_ON;
+	return AIROHA_XPON_MCAST_GEM_AUTO;
+}
 
 void airoha_xpon_disarm_upstream(struct airoha_xpon *xpon, const char *reason)
 {
@@ -104,6 +138,9 @@ void airoha_xpon_clear_assignment(struct airoha_xpon *xpon)
 	WRITE_ONCE(xpon->data_path.pending_count, 0);
 	atomic_set(&xpon->data_path_retry_pending, 0);
 	xpon->data_path.configured = false;
+	WRITE_ONCE(xpon->data_path.multicast_gem_active, false);
+	xpon->data_path.multicast_idle_since = 0;
+	cancel_delayed_work(&xpon->mcast_work);
 }
 
 /*
@@ -289,6 +326,292 @@ airoha_xpon_data_path_has_gem(const struct airoha_xpon_data_path_entry *entries,
 	return false;
 }
 
+static bool airoha_xpon_data_path_has_unicast_gem(
+	const struct airoha_xpon_data_path_entry *entries, unsigned int count,
+	u16 gem_id)
+{
+	unsigned int i;
+
+	for (i = 0; i < count; i++)
+		if (!entries[i].multicast && entries[i].gem_id == gem_id)
+			return true;
+
+	return false;
+}
+
+static bool airoha_xpon_data_path_has_multicast(
+	const struct airoha_xpon_data_path_entry *entries, unsigned int count)
+{
+	unsigned int i;
+
+	for (i = 0; i < count; i++)
+		if (entries[i].multicast)
+			return true;
+
+	return false;
+}
+
+static bool airoha_xpon_unicast_paths_equal(
+	const struct airoha_xpon_data_path_entry *a, unsigned int a_count,
+	const struct airoha_xpon_data_path_entry *b, unsigned int b_count)
+{
+	unsigned int i = 0, j = 0;
+
+	while (true) {
+		while (i < a_count && a[i].multicast)
+			i++;
+		while (j < b_count && b[j].multicast)
+			j++;
+		if (i == a_count || j == b_count)
+			return i == a_count && j == b_count;
+		if (a[i].alloc_id != b[j].alloc_id ||
+		    a[i].gem_id != b[j].gem_id ||
+		    a[i].vlan_id != b[j].vlan_id ||
+		    a[i].tcont != b[j].tcont ||
+		    a[i].pbit_mask != b[j].pbit_mask)
+			return false;
+		i++;
+		j++;
+	}
+}
+
+static bool airoha_xpon_is_iptv_multicast_mac(const u8 *addr)
+{
+	/* IPv4 multicast MACs: 01:00:5e:00:00:00 .. 01:00:5e:7f:ff:ff. */
+	if (addr[0] == 0x01 && addr[1] == 0x00 && addr[2] == 0x5e &&
+	    !(addr[3] & 0x80)) {
+		/* Ignore 224.0.0.0/24 local link-control block (all-hosts,
+		 * all-routers, IGMPv3, mDNS, LLMNR, OSPF, VRRP, etc.).
+		 */
+		if (addr[3] == 0x00 && addr[4] == 0x00)
+			return false;
+		/* Ignore SSDP/UPnP (239.255.255.250). */
+		if (addr[3] == 0x7f && addr[4] == 0xff && addr[5] == 0xfa)
+			return false;
+		return true;
+	}
+
+	/* IPv6 multicast MACs: 33:33:xx:xx:xx:xx. */
+	if (addr[0] == 0x33 && addr[1] == 0x33) {
+		/* Ignore solicited-node NDP (ff02::1:ff00:0/104). */
+		if (addr[2] == 0xff)
+			return false;
+		/* Ignore link-local control groups (all-nodes/routers, MLDv2,
+		 * mDNSv6, SSDPv6) and DHCPv6/LLMNRv6 (ff02::1:2, ff02::1:3).
+		 */
+		if (addr[2] == 0x00 && addr[3] == 0x00 && addr[4] <= 0x01)
+			return false;
+		if (addr[2] == 0x00 && addr[3] == 0x01 && addr[4] == 0x00 &&
+		    (addr[5] == 0x02 || addr[5] == 0x03))
+			return false;
+		return true;
+	}
+
+	return false;
+}
+
+static bool airoha_xpon_pon_has_active_mcast(struct net_device *netdev)
+{
+	struct netdev_hw_addr *ha;
+	bool active = false;
+
+	if (!netdev)
+		return false;
+
+	/* 8021q vlan_dev_set_rx_mode() syncs upper VLAN ->mc lists onto pon0->mc. */
+	netif_addr_lock_bh(netdev);
+	netdev_for_each_mc_addr(ha, netdev) {
+		if (airoha_xpon_is_iptv_multicast_mac(ha->addr)) {
+			active = true;
+			break;
+		}
+	}
+	netif_addr_unlock_bh(netdev);
+
+	return active;
+}
+
+static bool airoha_xpon_mcast_want_open(struct airoha_xpon *xpon,
+                                        bool has_mcast)
+{
+	if (!has_mcast)
+		return false;
+
+	switch (xpon->data_path.multicast_gem_mode) {
+	case AIROHA_XPON_MCAST_GEM_OFF:
+		return false;
+	case AIROHA_XPON_MCAST_GEM_ON:
+		return true;
+	case AIROHA_XPON_MCAST_GEM_AUTO:
+	default:
+		return airoha_xpon_pon_has_active_mcast(xpon->pon_netdev);
+	}
+}
+
+static void airoha_xpon_update_mcast_work_locked(struct airoha_xpon *xpon)
+{
+	bool should_poll;
+
+	lockdep_assert_held(&xpon->state_lock);
+	should_poll = !xpon->stopping &&
+	              xpon->active_mode_valid &&
+	              !airoha_xpon_mode_is_epon(xpon->active_mode) &&
+	              xpon->mac_initialized &&
+	              xpon->onu_state == AIROHA_XGPON_O5 &&
+	              xpon->data_path.configured &&
+	              xpon->data_path.multicast_gem_mode ==
+	                      AIROHA_XPON_MCAST_GEM_AUTO &&
+	              airoha_xpon_data_path_has_multicast(
+			      xpon->data_path.entries, xpon->data_path.count);
+
+	if (should_poll)
+		mod_delayed_work(system_wq, &xpon->mcast_work,
+		                 msecs_to_jiffies(AIROHA_XPON_MCAST_POLL_MS));
+	else
+		cancel_delayed_work(&xpon->mcast_work);
+}
+
+static int airoha_xpon_sync_multicast_gems_locked(struct airoha_xpon *xpon,
+                                                  bool want_active)
+{
+	bool has_mcast, target;
+	unsigned int i;
+	int ret;
+
+	lockdep_assert_held(&xpon->state_lock);
+	lockdep_assert_held(&xpon->ploam_lock);
+
+	if (!xpon->mac_initialized || xpon->onu_state != AIROHA_XGPON_O5 ||
+	    !xpon->data_path.configured)
+		return 0;
+
+	has_mcast = airoha_xpon_data_path_has_multicast(
+		xpon->data_path.entries, xpon->data_path.count);
+	target = has_mcast && want_active;
+	if (target == xpon->data_path.multicast_gem_active)
+		return 0;
+
+	for (i = 0; i < xpon->data_path.count; i++) {
+		const struct airoha_xpon_data_path_entry *entry =
+			&xpon->data_path.entries[i];
+
+		if (!entry->multicast)
+			continue;
+		if (!target &&
+		    airoha_xpon_data_path_has_unicast_gem(
+			    xpon->data_path.entries, xpon->data_path.count,
+			    entry->gem_id))
+			continue;
+		ret = airoha_xpon_set_gem(xpon, entry->gem_id, target, false);
+		if (ret)
+			return ret;
+	}
+
+	WRITE_ONCE(xpon->data_path.multicast_gem_active, target);
+	xpon->data_path.multicast_gem_toggles++;
+	dev_info(xpon->dev, "multicast GEM RX %s (mode=%s)\n",
+	         target ? "enabled" : "disabled",
+	         airoha_xpon_mcast_gem_mode_name(
+			 xpon->data_path.multicast_gem_mode));
+	return 0;
+}
+
+int airoha_xpon_set_multicast_gem_mode(struct airoha_xpon *xpon, u8 mode)
+{
+	bool want_active;
+	int ret = 0;
+
+	if (mode > AIROHA_XPON_MCAST_GEM_AUTO)
+		return -EINVAL;
+
+	mutex_lock(&xpon->state_lock);
+	xpon->data_path.multicast_gem_mode = mode;
+	xpon->data_path.multicast_idle_since = 0;
+	if (xpon->active_mode_valid &&
+	    !airoha_xpon_mode_is_epon(xpon->active_mode) &&
+	    xpon->mac_initialized && xpon->onu_state == AIROHA_XGPON_O5 &&
+	    xpon->data_path.configured) {
+		want_active = airoha_xpon_mcast_want_open(
+			xpon,
+			airoha_xpon_data_path_has_multicast(
+				xpon->data_path.entries,
+				xpon->data_path.count));
+		mutex_lock(&xpon->ploam_lock);
+		ret = airoha_xpon_sync_multicast_gems_locked(xpon, want_active);
+		mutex_unlock(&xpon->ploam_lock);
+	}
+	airoha_xpon_update_mcast_work_locked(xpon);
+	mutex_unlock(&xpon->state_lock);
+	return ret;
+}
+
+void airoha_xpon_mcast_work(struct work_struct *work)
+{
+	struct airoha_xpon *xpon = container_of(to_delayed_work(work),
+	                                        struct airoha_xpon, mcast_work);
+	bool has_sub, requeue = false;
+	int ret;
+
+	if (READ_ONCE(xpon->stopping))
+		return;
+
+	has_sub = airoha_xpon_pon_has_active_mcast(xpon->pon_netdev);
+
+	mutex_lock(&xpon->state_lock);
+	if (xpon->stopping || !xpon->active_mode_valid ||
+	    airoha_xpon_mode_is_epon(xpon->active_mode) ||
+	    !xpon->mac_initialized || xpon->onu_state != AIROHA_XGPON_O5 ||
+	    !xpon->data_path.configured ||
+	    xpon->data_path.multicast_gem_mode != AIROHA_XPON_MCAST_GEM_AUTO ||
+	    !airoha_xpon_data_path_has_multicast(xpon->data_path.entries,
+	                                         xpon->data_path.count))
+		goto out_unlock;
+
+	requeue = true;
+	if (has_sub) {
+		xpon->data_path.multicast_idle_since = 0;
+		if (!xpon->data_path.multicast_gem_active) {
+			mutex_lock(&xpon->ploam_lock);
+			ret = airoha_xpon_sync_multicast_gems_locked(xpon, true);
+			mutex_unlock(&xpon->ploam_lock);
+			if (ret)
+				dev_warn_ratelimited(
+					xpon->dev,
+					"failed to enable multicast GEM RX: %d\n",
+					ret);
+		}
+	} else if (xpon->data_path.multicast_gem_active) {
+		if (!xpon->data_path.multicast_idle_since) {
+			xpon->data_path.multicast_idle_since = jiffies;
+		} else if (time_after_eq(
+				   jiffies,
+				   xpon->data_path.multicast_idle_since +
+					   msecs_to_jiffies(
+						   AIROHA_XPON_MCAST_IDLE_CLOSE_MS))) {
+			mutex_lock(&xpon->ploam_lock);
+			ret = airoha_xpon_sync_multicast_gems_locked(xpon,
+			                                             false);
+			mutex_unlock(&xpon->ploam_lock);
+			if (ret)
+				dev_warn_ratelimited(
+					xpon->dev,
+					"failed to disable multicast GEM RX: %d\n",
+					ret);
+			else
+				xpon->data_path.multicast_idle_since = 0;
+		}
+	} else {
+		xpon->data_path.multicast_idle_since = 0;
+	}
+
+out_unlock:
+	mutex_unlock(&xpon->state_lock);
+	if (requeue && !READ_ONCE(xpon->stopping))
+		schedule_delayed_work(
+			&xpon->mcast_work,
+			msecs_to_jiffies(AIROHA_XPON_MCAST_POLL_MS));
+}
+
 static int airoha_xpon_apply_data_paths_locked(
 	struct airoha_xpon *xpon,
 	const struct airoha_xpon_data_path_entry *requested, unsigned int count)
@@ -297,11 +620,15 @@ static int airoha_xpon_apply_data_paths_locked(
 	struct airoha_pon_flow_config flows[AIROHA_XPON_MAX_DATA_PATHS];
 	unsigned int flow_count = 0;
 	unsigned int i, j;
+	bool has_mcast, mcast_open, hitless_mcast_only;
 	int ret = 0;
 
 	lockdep_assert_held(&xpon->state_lock);
 	if (!xpon->mac_initialized || xpon->onu_state != AIROHA_XGPON_O5)
 		return -ENOLINK;
+
+	has_mcast = airoha_xpon_data_path_has_multicast(requested, count);
+	mcast_open = airoha_xpon_mcast_want_open(xpon, has_mcast);
 
 	mutex_lock(&xpon->ploam_lock);
 	/*
@@ -337,15 +664,71 @@ static int airoha_xpon_apply_data_paths_locked(
 	}
 	WRITE_ONCE(xpon->data_path.pending_count, 0);
 
+	/*
+	 * Multicast GEMs live solely in AIROHA_XGPON_GEM_PORT_CFG and do not
+	 * affect QDMA/ETH upstream flows. When all unicast paths are unchanged,
+	 * update multicast GEMs hitlessly without dropping pon0 carrier.
+	 */
+	hitless_mcast_only = xpon->data_path.configured &&
+	                     airoha_xpon_unicast_paths_equal(
+				     xpon->data_path.entries,
+				     xpon->data_path.count, next, count);
+
+	if (hitless_mcast_only) {
+		for (i = 0; i < count; i++) {
+			if (!next[i].multicast)
+				continue;
+			if (!mcast_open &&
+			    airoha_xpon_data_path_has_unicast_gem(
+				    next, count, next[i].gem_id))
+				continue;
+			ret = airoha_xpon_set_gem(xpon, next[i].gem_id,
+			                          mcast_open, false);
+			if (ret)
+				goto out_ploam;
+		}
+		for (i = 0; i < xpon->data_path.count; i++) {
+			const struct airoha_xpon_data_path_entry *old =
+				&xpon->data_path.entries[i];
+
+			if (old->multicast &&
+			    !airoha_xpon_data_path_has_gem(next, count,
+			                                   old->gem_id))
+				airoha_xpon_set_gem(xpon, old->gem_id, false,
+				                    false);
+		}
+		memcpy(xpon->data_path.entries, next, sizeof(next[0]) * count);
+		xpon->data_path.count = count;
+		WRITE_ONCE(xpon->data_path.multicast_gem_active,
+		           has_mcast && mcast_open);
+		xpon->data_path.multicast_idle_since = 0;
+		airoha_xpon_update_mcast_work_locked(xpon);
+		dev_info(xpon->dev,
+		         "data paths updated hitlessly (multicast-only): count=%u, multicast_rx=%s (mode=%s)\n",
+		         count,
+		         xpon->data_path.multicast_gem_active ? "on" : "off",
+		         airoha_xpon_mcast_gem_mode_name(
+				 xpon->data_path.multicast_gem_mode));
+		goto out_ploam;
+	}
+
 	/* Keep Linux TX queues stopped until the complete flow table is active. */
 	airoha_xpon_set_data_path_link(xpon, false);
 	for (i = 0; i < count; i++) {
-		ret = airoha_xpon_set_gem(xpon, next[i].gem_id, true,
-		                          !next[i].multicast);
+		if (next[i].multicast) {
+			if (!mcast_open &&
+			    airoha_xpon_data_path_has_unicast_gem(
+				    next, count, next[i].gem_id))
+				continue;
+			ret = airoha_xpon_set_gem(xpon, next[i].gem_id,
+			                          mcast_open, false);
+			if (ret)
+				goto out_ploam;
+			continue;
+		}
+		ret = airoha_xpon_set_gem(xpon, next[i].gem_id, true, true);
 		if (ret)
 			goto out_ploam;
-		if (next[i].multicast)
-			continue;
 		flows[flow_count].tcont = next[i].tcont;
 		flows[flow_count].gem_id = next[i].gem_id;
 		flows[flow_count].vlan_id = next[i].vlan_id;
@@ -383,8 +766,16 @@ static int airoha_xpon_apply_data_paths_locked(
 		xpon->data_path.tcont = 0;
 	}
 	xpon->data_path.configured = true;
+	WRITE_ONCE(xpon->data_path.multicast_gem_active,
+	           has_mcast && mcast_open);
+	xpon->data_path.multicast_idle_since = 0;
 	airoha_xpon_set_data_path_link(xpon, true);
-	dev_info(xpon->dev, "data paths mapped: count=%u\n", count);
+	airoha_xpon_update_mcast_work_locked(xpon);
+	dev_info(xpon->dev,
+	         "data paths mapped: count=%u, multicast_rx=%s (mode=%s)\n",
+	         count, xpon->data_path.multicast_gem_active ? "on" : "off",
+	         airoha_xpon_mcast_gem_mode_name(
+			 xpon->data_path.multicast_gem_mode));
 
 out_ploam:
 	mutex_unlock(&xpon->ploam_lock);
@@ -498,6 +889,9 @@ int airoha_xpon_clear_data_path(struct airoha_xpon *xpon)
 		xpon->data_path.gem_id = 0;
 		xpon->data_path.tcont = 0;
 		xpon->data_path.configured = false;
+		WRITE_ONCE(xpon->data_path.multicast_gem_active, false);
+		xpon->data_path.multicast_idle_since = 0;
+		cancel_delayed_work(&xpon->mcast_work);
 		xpon->service_ready = false;
 		airoha_xpon_leds_update(xpon);
 		dev_info(xpon->dev, "data path cleared\n");
