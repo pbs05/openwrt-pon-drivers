@@ -637,8 +637,11 @@ static int airoha_xpon_send_ack(struct airoha_xpon *xpon, u8 seq,
                                 u8 completion_code)
 {
 	u8 message[AIROHA_XGPON_PLOAMU_BYTES] = {};
+	u32 key_index;
 
-	/* Upstream PLOAM dest/msg/seq occupy bytes 4–7; downstream uses 0–3. */
+	/* Upstream PLOAM carries the active PIK index at byte 3, dest/msg/seq at 4–7. */
+	key_index = airoha_xgpon_read(xpon, AIROHA_XGPON_CUR_KIDX);
+	message[3] = !!(key_index & AIROHA_XGPON_CUR_PIK_INDEX);
 	message[4] = xpon->onu_id >> 8;
 	message[5] = xpon->onu_id;
 	message[6] = AIROHA_XGPON_PLOAMU_ACKNOWLEDGE;
@@ -651,7 +654,10 @@ static int airoha_xpon_send_ack(struct airoha_xpon *xpon, u8 seq,
 static int airoha_xpon_send_registration(struct airoha_xpon *xpon, u8 seq)
 {
 	u8 message[AIROHA_XGPON_PLOAMU_BYTES] = {};
+	u32 key_index;
 
+	key_index = airoha_xgpon_read(xpon, AIROHA_XGPON_CUR_KIDX);
+	message[3] = !!(key_index & AIROHA_XGPON_CUR_PIK_INDEX);
 	message[4] = xpon->onu_id >> 8;
 	message[5] = xpon->onu_id;
 	message[6] = AIROHA_XGPON_PLOAMU_REGISTRATION;
@@ -965,20 +971,33 @@ static int airoha_xpon_accept_ranging_time(struct airoha_xpon *xpon,
 		return ret;
 
 	if (xpon->onu_state == AIROHA_XGPON_O4) {
+		u32 resync = 0;
+		int sync_ret;
+
 		if (dest != xpon->onu_id || !absolute)
 			return -EINVAL;
 		xpon->eqd = eqd;
 		airoha_xgpon_write(xpon, AIROHA_XGPON_EQD, eqd);
 		airoha_xpon_set_onu_state(xpon, AIROHA_XGPON_O5);
-		/* The OLT waits for the ranging ACK before provisioning the line. */
-		ret = airoha_xpon_send_ack(xpon, message[3],
-		                           AIROHA_XGPON_PLOAM_ACK_OK);
+		/*
+		 * Wait at least two XG-PON frame boundaries (250 us) and poll
+		 * TX_SYNC_READY (matching vendor gponDevGetTxSyncRdy) so the
+		 * MAC latches EqD and O5 state before queueing the ranging ACK.
+		 */
+		usleep_range(250, 400);
+		sync_ret = readl_poll_timeout(
+			xpon->xgpon_base + AIROHA_XGPON_DBG_RESYNC, resync,
+			resync & AIROHA_XGPON_TX_SYNC_READY, 10, 3000);
 		xpon->lifecycle = AIROHA_XPON_OPERATIONAL;
 		airoha_xpon_update_omci_link(xpon);
 		if (xpon->data_path.configured && xpon->pon_netdev)
 			airoha_xpon_set_data_path_link(xpon, true);
-		dev_info(xpon->dev, "PLOAM: entered O5, EqD=0x%08x, ACK=%d\n",
-		         eqd, ret);
+		/* The OLT waits for the ranging ACK before provisioning the line. */
+		ret = airoha_xpon_send_ack(xpon, message[3],
+		                           AIROHA_XGPON_PLOAM_ACK_OK);
+		dev_info(xpon->dev,
+		         "PLOAM: entered O5, EqD=0x%08x, tx_sync=%d, ACK=%d\n",
+		         eqd, sync_ret, ret);
 		return ret;
 	}
 
@@ -1054,6 +1073,10 @@ static int airoha_xpon_handle_ploamd(struct airoha_xpon *xpon,
 		if (dest != xpon->onu_id && !airoha_xpon_is_broadcast(xpon, dest))
 			return -EADDRNOTAVAIL;
 		ret = airoha_xpon_program_profile(xpon, message);
+		if (!ret && xpon->onu_state == AIROHA_XGPON_O5 &&
+		    dest == xpon->onu_id)
+			ret = airoha_xpon_send_ack(xpon, message[3],
+			                           AIROHA_XGPON_PLOAM_ACK_OK);
 		break;
 	case AIROHA_XGPON_PLOAMD_ASSIGN_ONU_ID:
 		ret = airoha_xpon_accept_assign_onu_id(xpon, message);
