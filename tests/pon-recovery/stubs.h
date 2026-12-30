@@ -52,7 +52,9 @@ static inline int atomic_xchg(int *p, int value) { int old = *p; *p = value; ret
 #define airoha_xpon_handle_optical_loss_locked(...) (false)
 #define airoha_xpon_xgpon_advance(...) ((void)0)
 #define airoha_xpon_xgpon_drain_ploamd_locked(...) ((void)0)
+enum { AIROHA_XPON_RESTART_DEACTIVATE = 1, AIROHA_XPON_RESTART_MBI_OVERRUN };
 #define airoha_xpon_xgpon_restart_mac(...) ((void)0)
+#define airoha_xpon_xgpon_recover_mbi_overrun(...) ((void)0)
 #define airoha_xpon_retry_data_paths(...) ((void)0)
 #define airoha_xpon_xgpon_note_serial_number(...) ((void)0)
 #define airoha_xpon_xgpon_emergency_stop(...) ((void)0)

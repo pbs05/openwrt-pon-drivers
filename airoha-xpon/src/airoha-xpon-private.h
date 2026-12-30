@@ -9,6 +9,7 @@
 #include <linux/list.h>
 #include <linux/mutex.h>
 #include <linux/pcs/pcs-airoha.h>
+#include <linux/ratelimit.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
 
@@ -187,6 +188,24 @@ struct airoha_xpon_stats {
 	unsigned int tx_late_error_count;
 	unsigned int tx_resync_count;
 	unsigned int tx_resync_failure_count;
+	unsigned int mbi_recovery_requested_count;
+	unsigned int mbi_recovery_suppressed_count;
+	unsigned int mbi_transient_overrun_count;
+	unsigned int mbi_soft_reset_count;
+	unsigned int mbi_soft_reset_success_count;
+	unsigned int mbi_soft_reset_fallback_count;
+	unsigned int mac_restart_count;
+	unsigned int mbi_stop_timeout_count;
+	u32 last_mbi_stop_timeout_raw;
+	bool first_mbi_overrun_recorded;
+	unsigned long first_mbi_overrun_jiffies;
+	u32 first_mbi_overrun_fifo_error;
+	u32 first_mbi_overrun_tx_error;
+	u32 first_mbi_overrun_rx_error;
+	u32 first_mbi_overrun_bwm_check;
+	u32 first_mbi_overrun_tx_align_fifo;
+	u32 first_mbi_overrun_xgem_rx;
+	u32 first_mbi_overrun_mbi_rx_pkt;
 	u32 latched_fifo_error;
 	u32 latched_tx_error;
 	u32 latched_rx_error;
@@ -290,6 +309,14 @@ struct airoha_xpon {
 	unsigned long no_sync_since;
 	unsigned long mbi_overrun_window;
 	unsigned int mbi_overrun_in_window;
+	u32 mbi_overrun_window_mbi_rx_pkt;
+	bool mbi_overrun_window_triggered;
+	bool mbi_soft_reset_pending;
+	unsigned long mbi_soft_reset_jiffies;
+	u32 mbi_soft_reset_mbi_rx_pkt;
+	u32 mbi_soft_reset_xgem_rx;
+	u32 mbi_soft_reset_tx_bursts;
+	struct ratelimit_state mbi_restart_limit;
 	int mac_irq;
 	int phy_irq;
 	atomic_t phy_events;
