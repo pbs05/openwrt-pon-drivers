@@ -39,11 +39,14 @@ static void airoha_xpon_xgpon_stop_mac_interfaces(struct airoha_xpon *xpon,
 		(value & AIROHA_XGPON_MBI_MPI_STOP_DONE_MASK) ==
 			AIROHA_XGPON_MBI_MPI_STOP_DONE_MASK,
 		1, 3000);
-	if (ret)
+	if (ret) {
+		xpon->stats.mbi_stop_timeout_count++;
+		WRITE_ONCE(xpon->stats.last_mbi_stop_timeout_raw, value);
 		dev_warn_ratelimited(
 			xpon->dev,
 			"timed out stopping XG-PON MBI/MPI (%s), raw=0x%08x\n",
 			reason, value);
+	}
 }
 
 void airoha_xpon_clear_mac_errors(struct airoha_xpon *xpon,
@@ -100,6 +103,13 @@ static int airoha_xpon_xgpon_resync_tx_locked(struct airoha_xpon *xpon)
 	ret = airoha_xpon_xgpon_set_tx_interface_stop(
 		xpon, AIROHA_XGPON_MBI_TX_STOP, AIROHA_XGPON_MBI_TX_STOP_DONE,
 		true);
+	if (ret)
+		goto out_restore;
+
+	/* Match vendor gponDevSwResyncCompleteProcess(): drain TX align FIFO first. */
+	ret = readl_poll_timeout_atomic(
+		xpon->xgpon_base + AIROHA_XGPON_DBG_TX_ALIGN_FIFO_STS, value,
+		!(value & AIROHA_XGPON_TX_ALIGN_FIFO_USED_MASK), 1, 3000);
 	if (ret)
 		goto out_restore;
 
@@ -247,31 +257,72 @@ irqreturn_t airoha_xpon_xgpon_phy_irq(struct airoha_xpon *xpon)
 	return IRQ_HANDLED;
 }
 
-static unsigned int rx_mbi_threshold;
-module_param(rx_mbi_threshold, uint, 0444);
-MODULE_PARM_DESC(rx_mbi_threshold, "RX MBI overruns per 10 seconds for MAC recovery (0 disables)");
+static unsigned int rx_mbi_threshold = 100;
+module_param(rx_mbi_threshold, uint, 0644);
+MODULE_PARM_DESC(
+	rx_mbi_threshold,
+	"RX MBI overruns per 10 seconds with stalled RX_MBI_PKT_CNT for MAC recovery (0 disables)");
 
-static void airoha_xpon_count_mbi_overrun(struct airoha_xpon *xpon)
+static void airoha_xpon_count_mbi_overrun(struct airoha_xpon *xpon,
+                                          u32 mbi_rx_pkt)
 {
+	unsigned int threshold = READ_ONCE(rx_mbi_threshold);
 	unsigned long now = jiffies;
+	bool stage2_escalate;
 
-	/* The first overrun starts a ten-second window shared by both FIFO flags. */
+	if (!threshold)
+		return;
+
+	/*
+	 * Start a new 10-second window on the first overrun, after expiry, or
+	 * whenever MBI->GDM2 packets resumed advancing (transient congestion).
+	 */
 	if (!xpon->mbi_overrun_in_window ||
-	    now - xpon->mbi_overrun_window >= 10 * HZ) {
+	    now - xpon->mbi_overrun_window >= 10 * HZ ||
+	    mbi_rx_pkt != xpon->mbi_overrun_window_mbi_rx_pkt) {
+		if (xpon->mbi_overrun_in_window &&
+		    mbi_rx_pkt != xpon->mbi_overrun_window_mbi_rx_pkt)
+			xpon->stats.mbi_transient_overrun_count++;
 		xpon->mbi_overrun_window = now;
 		xpon->mbi_overrun_in_window = 0;
+		xpon->mbi_overrun_window_mbi_rx_pkt = mbi_rx_pkt;
+		xpon->mbi_overrun_window_triggered = false;
 	}
 
-	/* Equality schedules one restart per window, even during an IRQ storm. */
-	if (++xpon->mbi_overrun_in_window == rx_mbi_threshold)
-		atomic_cmpxchg(&xpon->mac_restart_pending, 0,
-		               AIROHA_XPON_RESTART_MBI_OVERRUN);
+	xpon->mbi_overrun_in_window++;
+	/* Trigger at most once per stalled window, even if threshold is lowered. */
+	if (!xpon->mbi_overrun_window_triggered &&
+	    xpon->mbi_overrun_in_window >= threshold) {
+		if (atomic_read(&xpon->mac_restart_pending))
+			return;
+		xpon->mbi_overrun_window_triggered = true;
+		/*
+		 * Escalating an unrecovered Stage 1 soft reset to Stage 2 is
+		 * part of the same wedge incident and must not burn a second
+		 * rate-limit token.
+		 */
+		stage2_escalate =
+			smp_load_acquire(&xpon->mbi_soft_reset_pending) &&
+			mbi_rx_pkt == xpon->mbi_soft_reset_mbi_rx_pkt;
+		if (stage2_escalate || __ratelimit(&xpon->mbi_restart_limit)) {
+			xpon->stats.mbi_recovery_requested_count++;
+			atomic_cmpxchg(&xpon->mac_restart_pending, 0,
+			               AIROHA_XPON_RESTART_MBI_OVERRUN);
+		} else {
+			xpon->stats.mbi_recovery_suppressed_count++;
+			dev_warn_ratelimited(
+				xpon->dev,
+				"RX MBI overrun MAC recovery rate-limited\n");
+		}
+	}
 }
 
 irqreturn_t airoha_xpon_xgpon_irq(struct airoha_xpon *xpon)
 {
 	u32 enabled, events, status;
 	u32 fifo_error = 0, tx_error = 0, rx_error = 0, bwm_check = 0;
+	u32 tx_align_fifo = 0, xgem_rx = 0, mbi_rx_pkt = 0;
+	bool first_mbi_snapshot = false;
 
 	status = airoha_xgpon_read(xpon, AIROHA_XGPON_INT_STATUS);
 	enabled = airoha_xgpon_read(xpon, AIROHA_XGPON_INT_ENABLE);
@@ -300,11 +351,17 @@ irqreturn_t airoha_xpon_xgpon_irq(struct airoha_xpon *xpon)
 		xpon->stats.registration_sent_count++;
 
 	if (events & AIROHA_XGPON_INT_ERROR_MASK) {
+		bool mbi_overrun;
+
 		fifo_error = airoha_xgpon_read(xpon, AIROHA_XGPON_FIFO_ERR_STS);
 		tx_error = airoha_xgpon_read(xpon, AIROHA_XGPON_TX_ERR_STS);
 		rx_error = airoha_xgpon_read(xpon, AIROHA_XGPON_RX_ERR_STS);
 		bwm_check =
 			airoha_xgpon_read(xpon, AIROHA_XGPON_DBG_BWM_CHK_STS);
+		tx_align_fifo = airoha_xgpon_read(
+			xpon, AIROHA_XGPON_DBG_TX_ALIGN_FIFO_STS);
+		mbi_overrun =
+			!!(fifo_error & AIROHA_XGPON_FIFO_ERR_RX_MBI_OVERRUN_MASK);
 		WRITE_ONCE(xpon->stats.latched_fifo_error,
 		           READ_ONCE(xpon->stats.latched_fifo_error) |
 		                   fifo_error);
@@ -320,16 +377,37 @@ irqreturn_t airoha_xpon_xgpon_irq(struct airoha_xpon *xpon)
 			xpon->stats.rx_mbi_header_overrun_irq_count++;
 		if (fifo_error & AIROHA_XGPON_FIFO_ERR_RX_MBI_PAYLOAD_OVERRUN)
 			xpon->stats.rx_mbi_payload_overrun_irq_count++;
+		if (mbi_overrun) {
+			xgem_rx = airoha_xgpon_read(xpon,
+			                            AIROHA_XGPON_RX_XGEM_CNT);
+			mbi_rx_pkt = airoha_xgpon_read(
+				xpon, AIROHA_XGPON_RX_MBI_PKT_CNT);
+			if (!READ_ONCE(xpon->stats.first_mbi_overrun_recorded)) {
+				xpon->stats.first_mbi_overrun_jiffies = jiffies;
+				xpon->stats.first_mbi_overrun_fifo_error =
+					fifo_error;
+				xpon->stats.first_mbi_overrun_tx_error =
+					tx_error;
+				xpon->stats.first_mbi_overrun_rx_error =
+					rx_error;
+				xpon->stats.first_mbi_overrun_bwm_check =
+					bwm_check;
+				xpon->stats.first_mbi_overrun_tx_align_fifo =
+					tx_align_fifo;
+				xpon->stats.first_mbi_overrun_xgem_rx = xgem_rx;
+				xpon->stats.first_mbi_overrun_mbi_rx_pkt =
+					mbi_rx_pkt;
+				smp_store_release(
+					&xpon->stats.first_mbi_overrun_recorded,
+					true);
+				first_mbi_snapshot = true;
+			}
+		}
 
 		airoha_xgpon_write(xpon, AIROHA_XGPON_FIFO_ERR_STS, U32_MAX);
 		airoha_xgpon_write(xpon, AIROHA_XGPON_TX_ERR_STS, U32_MAX);
 		airoha_xgpon_write(xpon, AIROHA_XGPON_RX_ERR_STS, U32_MAX);
 		airoha_xgpon_write(xpon, AIROHA_XGPON_DBG_BWM_CHK_STS, U32_MAX);
-		dev_warn_ratelimited(
-			xpon->dev,
-			"XG-PON MAC error: int=0x%08x fifo=0x%08x tx=0x%08x rx=0x%08x bwm=0x%08x\n",
-			(u32)(events & AIROHA_XGPON_INT_ERROR_MASK), fifo_error,
-			tx_error, rx_error, bwm_check);
 
 		if ((events & AIROHA_XGPON_INT_TX_ERROR) &&
 		    (tx_error & AIROHA_XGPON_TX_ERR_LATE_START)) {
@@ -338,9 +416,8 @@ irqreturn_t airoha_xpon_xgpon_irq(struct airoha_xpon *xpon)
 			mod_delayed_work(system_wq, &xpon->link_work, 0);
 		}
 
-		if (rx_mbi_threshold &&
-		    (fifo_error & AIROHA_XGPON_FIFO_ERR_RX_MBI_OVERRUN_MASK))
-			airoha_xpon_count_mbi_overrun(xpon);
+		if (mbi_overrun)
+			airoha_xpon_count_mbi_overrun(xpon, mbi_rx_pkt);
 	}
 
 	if ((events & AIROHA_XGPON_INT_PLOAMD_RECV) &&
@@ -351,6 +428,20 @@ irqreturn_t airoha_xpon_xgpon_irq(struct airoha_xpon *xpon)
 	if (atomic_read(&xpon->mac_restart_pending) ||
 	    atomic_read(&xpon->data_path_retry_pending))
 		mod_delayed_work(system_wq, &xpon->link_work, 0);
+
+	/* Defer synchronous console logging until W1C clears, PLOAMd, and work queueing finish. */
+	if (first_mbi_snapshot)
+		dev_warn(
+			xpon->dev,
+			"first XG-PON RX MBI overrun: fifo=0x%08x tx=0x%08x rx=0x%08x bwm=0x%08x tx_align=0x%08x xgem_rx=%u mbi_rx=%u\n",
+			fifo_error, tx_error, rx_error, bwm_check,
+			tx_align_fifo, xgem_rx, mbi_rx_pkt);
+	else if (events & AIROHA_XGPON_INT_ERROR_MASK)
+		dev_warn_ratelimited(
+			xpon->dev,
+			"XG-PON MAC error: int=0x%08x fifo=0x%08x tx=0x%08x rx=0x%08x bwm=0x%08x tx_align=0x%08x\n",
+			(u32)(events & AIROHA_XGPON_INT_ERROR_MASK), fifo_error,
+			tx_error, rx_error, bwm_check, tx_align_fifo);
 
 	return IRQ_HANDLED;
 }
@@ -630,12 +721,16 @@ void airoha_xpon_xgpon_stop_rx(struct airoha_xpon *xpon)
 	u32 rx_ctrl;
 	int ret;
 
-	atomic_set(&xpon->tx_resync_pending, 0);
 	if (xpon->xgpon_irq_enabled) {
 		airoha_xgpon_write(xpon, AIROHA_XGPON_INT_ENABLE, 0);
 		xpon->xgpon_irq_enabled = false;
 		synchronize_irq(xpon->mac_irq);
 	}
+	atomic_set(&xpon->tx_resync_pending, 0);
+	atomic_set(&xpon->mac_restart_pending, 0);
+	xpon->mbi_overrun_in_window = 0;
+	xpon->mbi_overrun_window_triggered = false;
+	WRITE_ONCE(xpon->mbi_soft_reset_pending, false);
 
 	airoha_xpon_xgpon_counters_update(xpon);
 	ret = airoha_pcs_pon_stop_rx(xpon->pcs);
@@ -662,15 +757,30 @@ void airoha_xpon_xgpon_stop_rx(struct airoha_xpon *xpon)
 
 void airoha_xpon_xgpon_restart_mac(struct airoha_xpon *xpon, const char *reason)
 {
+	u32 tx_align_before = 0, tx_align_after;
+
+	xpon->stats.mac_restart_count++;
 	airoha_xpon_xgpon_counters_update(xpon);
-	atomic_set(&xpon->tx_resync_pending, 0);
 	airoha_xgpon_write(xpon, AIROHA_XGPON_INT_ENABLE, 0);
 	xpon->xgpon_irq_enabled = false;
 	synchronize_irq(xpon->mac_irq);
-	if (xpon->mac_initialized)
-		airoha_xpon_xgpon_stop_mac_interfaces(xpon, reason);
+	atomic_set(&xpon->tx_resync_pending, 0);
+	atomic_set(&xpon->mac_restart_pending, 0);
+	xpon->mbi_overrun_in_window = 0;
+	xpon->mbi_overrun_window_triggered = false;
+	WRITE_ONCE(xpon->mbi_soft_reset_pending, false);
+	if (xpon->mac_initialized) {
+		tx_align_before = airoha_xgpon_read(
+			xpon, AIROHA_XGPON_DBG_TX_ALIGN_FIFO_STS);
+		if ((airoha_xgpon_read(xpon, AIROHA_XGPON_MBI_MPI_STOP) &
+		     AIROHA_XGPON_MBI_MPI_STOP_MASK) !=
+		    AIROHA_XGPON_MBI_MPI_STOP_MASK)
+			airoha_xpon_xgpon_stop_mac_interfaces(xpon, reason);
+	}
 	airoha_xgpon_update_bits(xpon, AIROHA_XGPON_SW_RST,
 	                         AIROHA_XGPON_MAC_RESET_RELEASED, 0);
+	tx_align_after =
+		airoha_xgpon_read(xpon, AIROHA_XGPON_DBG_TX_ALIGN_FIFO_STS);
 	airoha_xpon_clear_assignment(xpon);
 	airoha_xpon_set_onu_state(xpon, AIROHA_XGPON_O1);
 	xpon->mac_initialized = false;
@@ -680,8 +790,276 @@ void airoha_xpon_xgpon_restart_mac(struct airoha_xpon *xpon, const char *reason)
 	xpon->burst_profile_programmed = false;
 	xpon->lifecycle = AIROHA_XPON_WAIT_LINE_SYNC;
 
-	dev_info(xpon->dev, "XG-PON MAC epoch reset (%s); PHY RX retained\n",
-	         reason);
+	dev_info(
+		xpon->dev,
+		"XG-PON MAC epoch reset (%s); PHY RX retained, tx_align=0x%08x->0x%08x\n",
+		reason, tx_align_before, tx_align_after);
+}
+
+static void airoha_xpon_xgpon_stop_for_soft_reset(struct airoha_xpon *xpon,
+                                                  bool *rx_timed_out,
+                                                  u32 *rx_raw)
+{
+	u32 rx_mask = AIROHA_XGPON_MBI_RX_STOP | AIROHA_XGPON_MPI_RX_STOP;
+	u32 rx_done = AIROHA_XGPON_MBI_RX_STOP_DONE |
+	              AIROHA_XGPON_MPI_RX_STOP_DONE;
+	u32 tx_mask = AIROHA_XGPON_MBI_TX_STOP | AIROHA_XGPON_MPI_TX_STOP;
+	u32 tx_done = AIROHA_XGPON_MBI_TX_STOP_DONE |
+	              AIROHA_XGPON_MPI_TX_STOP_DONE;
+	u32 value;
+	int ret;
+
+	/*
+	 * Stop RX first while TX keeps running so a wedged MBI_RX_STOP_DONE
+	 * cannot silence upstream DBA bursts and cause the OLT to drop grants.
+	 * Keep this window free of console printk until SW_RST is released.
+	 */
+	airoha_xgpon_update_bits(xpon, AIROHA_XGPON_MBI_MPI_STOP, rx_mask,
+	                         rx_mask);
+	ret = readl_poll_timeout_atomic(
+		xpon->xgpon_base + AIROHA_XGPON_MBI_MPI_STOP, value,
+		(value & rx_done) == rx_done, 1, 100);
+	*rx_timed_out = !!ret;
+	*rx_raw = value;
+	if (ret) {
+		xpon->stats.mbi_stop_timeout_count++;
+		WRITE_ONCE(xpon->stats.last_mbi_stop_timeout_raw, value);
+	}
+
+	airoha_xgpon_update_bits(xpon, AIROHA_XGPON_MBI_MPI_STOP, tx_mask,
+	                         tx_mask);
+	readl_poll_timeout_atomic(xpon->xgpon_base + AIROHA_XGPON_MBI_MPI_STOP,
+	                          value, (value & tx_done) == tx_done, 1, 100);
+}
+
+void airoha_xpon_xgpon_recover_mbi_overrun(struct airoha_xpon *xpon)
+{
+	u32 int_enable, key_index, kidx_set, value;
+	u32 onu_id_before, act_before, eqd_before, prof_before;
+	u32 ds_aes_before, us_aes_before;
+	u32 onu_id_after, act_after, eqd_after, prof_after;
+	u32 ds_aes_after, us_aes_after;
+	u32 mbi_rx_baseline, xgem_rx_baseline, tx_bursts_baseline;
+	u32 rx_stop_raw = 0;
+	u32 us_aes_mask = AIROHA_XGPON_US_AES_KEY_VALID |
+	                  AIROHA_XGPON_US_AES_KEY_INDEX;
+	bool rx_stop_timed_out = false;
+	int ret;
+
+	lockdep_assert_held(&xpon->state_lock);
+
+	if (!xpon->mac_initialized || xpon->onu_state != AIROHA_XGPON_O5) {
+		airoha_xpon_xgpon_restart_mac(xpon, "RX MBI overrun");
+		return;
+	}
+
+	if (READ_ONCE(xpon->mbi_soft_reset_pending)) {
+		u32 mbi_rx_pkt =
+			airoha_xgpon_read(xpon, AIROHA_XGPON_RX_MBI_PKT_CNT);
+		u32 tx_bursts =
+			airoha_xgpon_read(xpon, AIROHA_XGPON_TX_BURST_CNT);
+
+		WRITE_ONCE(xpon->mbi_soft_reset_pending, false);
+		if (mbi_rx_pkt == xpon->mbi_soft_reset_mbi_rx_pkt ||
+		    tx_bursts == xpon->mbi_soft_reset_tx_bursts) {
+			xpon->stats.mbi_soft_reset_fallback_count++;
+			airoha_xpon_xgpon_restart_mac(
+				xpon, "RX MBI overrun stage2 fallback");
+			return;
+		}
+		xpon->stats.mbi_soft_reset_success_count++;
+	}
+
+	/*
+	 * Stage 1: in-place MAC soft reset preserving O5/ONU-ID/EqD/GEM/T-CONT
+	 * state (matching vendor gpon_err_reset(0)), avoiding OLT re-ranging
+	 * and PPPoE drop when SW_RST only resets MAC datapath FIFOs/FSMs.
+	 */
+	airoha_xpon_xgpon_counters_update(xpon);
+	int_enable = airoha_xgpon_read(xpon, AIROHA_XGPON_INT_ENABLE);
+	airoha_xgpon_write(xpon, AIROHA_XGPON_INT_ENABLE, 0);
+	xpon->xgpon_irq_enabled = false;
+	synchronize_irq(xpon->mac_irq);
+	atomic_set(&xpon->mac_restart_pending, 0);
+	xpon->mbi_overrun_in_window = 0;
+	xpon->mbi_overrun_window_triggered = false;
+
+	mutex_lock(&xpon->ploam_lock);
+	key_index = airoha_xgpon_read(xpon, AIROHA_XGPON_CUR_KIDX);
+	onu_id_before = airoha_xgpon_read(xpon, AIROHA_XGPON_ONU_ID);
+	act_before = airoha_xgpon_read(xpon, AIROHA_XGPON_ACTIVATION_ST);
+	eqd_before = airoha_xgpon_read(xpon, AIROHA_XGPON_EQD);
+	prof_before = airoha_xgpon_read(xpon, AIROHA_XGPON_US_PROF_VLD);
+	ds_aes_before = airoha_xgpon_read(xpon, AIROHA_XGPON_DS_AES_KEY_VLD);
+	us_aes_before = airoha_xgpon_read(xpon, AIROHA_XGPON_US_AES_KEY_CTRL);
+
+	airoha_xpon_xgpon_stop_for_soft_reset(xpon, &rx_stop_timed_out,
+	                                      &rx_stop_raw);
+	airoha_xgpon_update_bits(xpon, AIROHA_XGPON_SW_RST,
+	                         AIROHA_XGPON_MAC_RESET_RELEASED, 0);
+	/*
+	 * Kernel airoha_eth P0 hook point: once exported for PON GDM2, pulse
+	 * GDMA2_CHN_RLS(0x1fb51520) bit 24 (MBI_RX_TERMINATE) while SW_RST=0.
+	 */
+	udelay(10);
+	airoha_xgpon_update_bits(xpon, AIROHA_XGPON_SW_RST,
+	                         AIROHA_XGPON_MAC_RESET_RELEASED,
+	                         AIROHA_XGPON_MAC_RESET_RELEASED);
+	/* Re-baseline MIB counters immediately so fallback restart_mac() cannot underflow. */
+	airoha_xpon_xgpon_counters_start(xpon);
+
+	onu_id_after = airoha_xgpon_read(xpon, AIROHA_XGPON_ONU_ID);
+	act_after = airoha_xgpon_read(xpon, AIROHA_XGPON_ACTIVATION_ST);
+	eqd_after = airoha_xgpon_read(xpon, AIROHA_XGPON_EQD);
+	prof_after = airoha_xgpon_read(xpon, AIROHA_XGPON_US_PROF_VLD);
+	ds_aes_after = airoha_xgpon_read(xpon, AIROHA_XGPON_DS_AES_KEY_VLD);
+	us_aes_after = airoha_xgpon_read(xpon, AIROHA_XGPON_US_AES_KEY_CTRL);
+	if (onu_id_after != onu_id_before ||
+	    FIELD_GET(AIROHA_XGPON_ACTIVATION_STATE_MASK, act_after) !=
+		    AIROHA_XGPON_O5 ||
+	    eqd_after != eqd_before || prof_after != prof_before ||
+	    (ds_aes_after & AIROHA_XGPON_DS_AES_UC_VALID_MASK) !=
+		    (ds_aes_before & AIROHA_XGPON_DS_AES_UC_VALID_MASK) ||
+	    (us_aes_after & us_aes_mask) != (us_aes_before & us_aes_mask)) {
+		mutex_unlock(&xpon->ploam_lock);
+		xpon->stats.mbi_soft_reset_fallback_count++;
+		dev_warn(
+			xpon->dev,
+			"XG-PON MAC soft reset cleared O5 state (onu=0x%08x->0x%08x act=0x%08x->0x%08x eqd=0x%08x->0x%08x prof=0x%08x->0x%08x ds_aes=0x%08x->0x%08x us_aes=0x%08x->0x%08x); falling back to full MAC restart\n",
+			onu_id_before, onu_id_after, act_before, act_after,
+			eqd_before, eqd_after, prof_before, prof_after,
+			ds_aes_before, ds_aes_after, us_aes_before,
+			us_aes_after);
+		airoha_xpon_xgpon_restart_mac(xpon,
+		                              "RX MBI soft-reset state lost");
+		return;
+	}
+
+	kidx_set = AIROHA_XGPON_SW_SET_PIK_ENABLE |
+	           AIROHA_XGPON_SW_SET_OIK_ENABLE;
+	if (key_index & AIROHA_XGPON_CUR_PIK_INDEX)
+		kidx_set |= AIROHA_XGPON_SW_SET_PIK_INDEX;
+	if (key_index & AIROHA_XGPON_CUR_OIK_INDEX)
+		kidx_set |= AIROHA_XGPON_SW_SET_OIK_INDEX;
+	airoha_xgpon_write(xpon, AIROHA_XGPON_SW_SET_KIDX, kidx_set);
+
+	airoha_xpon_clear_mac_errors(xpon, false);
+	/* Capture RX/TX baselines while MBI/MPI are still quiescent. */
+	mbi_rx_baseline = airoha_xgpon_read(xpon, AIROHA_XGPON_RX_MBI_PKT_CNT);
+	xgem_rx_baseline = airoha_xgpon_read(xpon, AIROHA_XGPON_RX_XGEM_CNT);
+	tx_bursts_baseline = airoha_xgpon_read(xpon, AIROHA_XGPON_TX_BURST_CNT);
+	airoha_xpon_xgpon_release_mac_interfaces(xpon);
+	ret = readl_poll_timeout_atomic(
+		xpon->xgpon_base + AIROHA_XGPON_DBG_RESYNC, value,
+		value & AIROHA_XGPON_TX_SYNC_READY, 1, 3000);
+	mutex_unlock(&xpon->ploam_lock);
+	if (ret) {
+		xpon->stats.mbi_soft_reset_fallback_count++;
+		dev_warn(
+			xpon->dev,
+			"XG-PON MAC soft reset lost TX_SYNC_READY (raw=0x%08x); falling back to full MAC restart\n",
+			value);
+		airoha_xpon_xgpon_restart_mac(
+			xpon, "RX MBI soft-reset TX sync lost");
+		return;
+	}
+
+	xpon->stats.mbi_soft_reset_count++;
+	xpon->mbi_soft_reset_jiffies = jiffies;
+	xpon->mbi_soft_reset_mbi_rx_pkt = mbi_rx_baseline;
+	xpon->mbi_soft_reset_xgem_rx = xgem_rx_baseline;
+	xpon->mbi_soft_reset_tx_bursts = tx_bursts_baseline;
+	smp_store_release(&xpon->mbi_soft_reset_pending, true);
+	airoha_xgpon_write(xpon, AIROHA_XGPON_INT_ENABLE, int_enable);
+	xpon->xgpon_irq_enabled = !!int_enable;
+	if (rx_stop_timed_out)
+		dev_warn_ratelimited(
+			xpon->dev,
+			"timed out stopping XG-PON MBI/MPI RX (RX MBI soft reset), raw=0x%08x\n",
+			rx_stop_raw);
+	dev_info(
+		xpon->dev,
+		"XG-PON RX MBI in-place soft reset completed; O5 preserved (onu=%u, kidx=0x%08x, mbi_rx=%u, tx_bursts=%u)\n",
+		xpon->onu_id, key_index, mbi_rx_baseline, tx_bursts_baseline);
+}
+
+static bool airoha_xpon_xgpon_check_mbi_soft_reset(struct airoha_xpon *xpon,
+                                                   unsigned long *delay)
+{
+	u32 mbi_rx_pkt, xgem_rx, tx_bursts;
+	bool rx_resumed, tx_resumed;
+
+	if (!READ_ONCE(xpon->mbi_soft_reset_pending))
+		return false;
+	if (!xpon->mac_initialized || xpon->onu_state != AIROHA_XGPON_O5) {
+		WRITE_ONCE(xpon->mbi_soft_reset_pending, false);
+		return false;
+	}
+
+	mbi_rx_pkt = airoha_xgpon_read(xpon, AIROHA_XGPON_RX_MBI_PKT_CNT);
+	tx_bursts = airoha_xgpon_read(xpon, AIROHA_XGPON_TX_BURST_CNT);
+	rx_resumed = mbi_rx_pkt != xpon->mbi_soft_reset_mbi_rx_pkt;
+	tx_resumed = tx_bursts != xpon->mbi_soft_reset_tx_bursts;
+	if (rx_resumed && tx_resumed) {
+		WRITE_ONCE(xpon->mbi_soft_reset_pending, false);
+		xpon->stats.mbi_soft_reset_success_count++;
+		dev_info(
+			xpon->dev,
+			"XG-PON RX MBI in-place soft reset verified; RX/TX resumed (mbi_rx=%u->%u, tx_bursts=%u->%u)\n",
+			xpon->mbi_soft_reset_mbi_rx_pkt, mbi_rx_pkt,
+			xpon->mbi_soft_reset_tx_bursts, tx_bursts);
+		return false;
+	}
+
+	/*
+	 * Healthy O5 transmits DBA bursts continuously (~8000/s). If TX bursts
+	 * stay frozen for 500 ms after soft reset (even when broadcast/multicast
+	 * RX resumes), escalate immediately to a full MAC epoch restart.
+	 */
+	if (!tx_resumed) {
+		if (time_after_eq(jiffies,
+		                  xpon->mbi_soft_reset_jiffies +
+		                          msecs_to_jiffies(500))) {
+			WRITE_ONCE(xpon->mbi_soft_reset_pending, false);
+			xpon->stats.mbi_soft_reset_fallback_count++;
+			dev_warn(
+				xpon->dev,
+				"XG-PON RX MBI soft reset left TX bursts stalled (tx_bursts=%u, mbi_rx=%u->%u); falling back to full MAC restart\n",
+				tx_bursts, xpon->mbi_soft_reset_mbi_rx_pkt,
+				mbi_rx_pkt);
+			airoha_xpon_xgpon_restart_mac(
+				xpon, "RX MBI soft-reset TX stalled");
+			*delay = msecs_to_jiffies(AIROHA_XPON_LINK_POLL_MS);
+			return true;
+		}
+		return false;
+	}
+
+	xgem_rx = airoha_xgpon_read(xpon, AIROHA_XGPON_RX_XGEM_CNT);
+	if (xgem_rx == xpon->mbi_soft_reset_xgem_rx) {
+		/*
+		 * TX bursts resumed, but no downstream XGEM frames have arrived
+		 * yet to prove whether MBI RX resumed. Defer until traffic arrives.
+		 */
+		xpon->mbi_soft_reset_jiffies = jiffies;
+		return false;
+	}
+
+	if (time_after_eq(jiffies,
+	                  xpon->mbi_soft_reset_jiffies +
+	                          msecs_to_jiffies(2000))) {
+		WRITE_ONCE(xpon->mbi_soft_reset_pending, false);
+		xpon->stats.mbi_soft_reset_fallback_count++;
+		dev_warn(
+			xpon->dev,
+			"XG-PON RX MBI soft reset did not resume RX (xgem=%u->%u, mbi_rx=%u); falling back to full MAC restart\n",
+			xpon->mbi_soft_reset_xgem_rx, xgem_rx, mbi_rx_pkt);
+		airoha_xpon_xgpon_restart_mac(
+			xpon, "RX MBI soft-reset verify timeout");
+		*delay = msecs_to_jiffies(AIROHA_XPON_LINK_POLL_MS);
+		return true;
+	}
+	return false;
 }
 
 static void airoha_xpon_xgpon_recover_no_sync(struct airoha_xpon *xpon,
@@ -789,6 +1167,9 @@ void airoha_xpon_xgpon_advance(struct airoha_xpon *xpon, u32 phy_events,
                                unsigned long *delay)
 {
 	int ret;
+
+	if (airoha_xpon_xgpon_check_mbi_soft_reset(xpon, delay))
+		return;
 
 	if (atomic_xchg(&xpon->tx_resync_pending, 0) && xpon->mac_initialized &&
 	    xpon->tx_armed) {

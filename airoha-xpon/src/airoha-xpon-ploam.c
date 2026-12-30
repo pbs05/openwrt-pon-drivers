@@ -739,8 +739,7 @@ static int airoha_xpon_handle_key_control(struct airoha_xpon *xpon,
 	data_key_index = message[6] & GENMASK(1, 0);
 	key_length = message[7];
 	xpon->crypto.key_control_rx_count++;
-	dev_info(
-		xpon->dev,
+	dev_dbg(xpon->dev,
 		"Key_Control received: seq=%u control=%s data-key-index=%u key-length=%u\n",
 		message[3],
 		control == AIROHA_XGPON_KEY_CONTROL_GENERATE ? "generate" :
@@ -1130,14 +1129,27 @@ unsigned int airoha_xpon_drain_ploamd(struct airoha_xpon *xpon)
 		}
 
 		ret = airoha_xpon_handle_ploamd(xpon, message);
-		dev_info_ratelimited(
-			xpon->dev,
-			"PLOAMd: dest=%u, msg-id=0x%02x, seq=%u, mic=%s, result=%d\n",
-			(message[0] << 8) | message[1], message[2], message[3],
-			message[AIROHA_XGPON_PLOAMD_BYTES - 1] & BIT(0) ?
-				"valid" :
-				"invalid",
-			ret);
+		if (ret)
+			dev_warn_ratelimited(
+				xpon->dev,
+				"PLOAMd: dest=%u, msg-id=0x%02x, seq=%u, mic=%s, result=%d\n",
+				(message[0] << 8) | message[1], message[2],
+				message[3],
+				message[AIROHA_XGPON_PLOAMD_BYTES - 1] &
+						BIT(0) ?
+					"valid" :
+					"invalid",
+				ret);
+		else
+			dev_dbg(xpon->dev,
+				"PLOAMd: dest=%u, msg-id=0x%02x, seq=%u, mic=%s, result=%d\n",
+				(message[0] << 8) | message[1], message[2],
+				message[3],
+				message[AIROHA_XGPON_PLOAMD_BYTES - 1] &
+						BIT(0) ?
+					"valid" :
+					"invalid",
+				ret);
 
 		if (fifo_status & AIROHA_XGPON_PLOAMD_FIFO_OVERRUN)
 			dev_warn_ratelimited(xpon->dev,

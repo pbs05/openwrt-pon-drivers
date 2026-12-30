@@ -456,9 +456,10 @@ static void airoha_xpon_link_work(struct work_struct *work)
 	if (!airoha_xpon_mode_is_epon(xpon->active_mode)) {
 		int restart = atomic_xchg(&xpon->mac_restart_pending, 0);
 
-		if (restart)
-			airoha_xpon_xgpon_restart_mac(xpon, restart == AIROHA_XPON_RESTART_MBI_OVERRUN ?
-				"RX MBI overrun" : "OLT Deactivate");
+		if (restart == AIROHA_XPON_RESTART_MBI_OVERRUN)
+			airoha_xpon_xgpon_recover_mbi_overrun(xpon);
+		else if (restart)
+			airoha_xpon_xgpon_restart_mac(xpon, "OLT Deactivate");
 		if (atomic_xchg(&xpon->data_path_retry_pending, 0))
 			airoha_xpon_retry_data_paths(xpon);
 	}
@@ -592,6 +593,8 @@ static int airoha_xpon_probe(struct platform_device *pdev)
 	xpon->dev = dev;
 	mutex_init(&xpon->state_lock);
 	mutex_init(&xpon->ploam_lock);
+	/* Keep per-device recovery budgets across MAC resets. */
+	ratelimit_state_init(&xpon->mbi_restart_limit, 300 * HZ, 3);
 	INIT_LIST_HEAD(&xpon->netlink_node);
 	INIT_WORK(&xpon->start_work, airoha_xpon_start_work);
 	INIT_DELAYED_WORK(&xpon->link_work, airoha_xpon_link_work);

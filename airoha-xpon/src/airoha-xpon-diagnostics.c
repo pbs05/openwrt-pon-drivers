@@ -501,7 +501,25 @@ static int pon_mac_debug_show(struct seq_file *m, void *unused)
 		           "rx_error: 0x%08x\n"
 		           "bwmap_check_control: 0x%08x\n"
 		           "bwmap_check_status: 0x%08x\n"
-		           "mbi_mpi_stop: 0x%08x\n",
+		           "tx_align_fifo_status: 0x%08x\n"
+		           "mbi_mpi_stop: 0x%08x\n"
+		           "rx_xgem_cnt: %u\n"
+		           "rx_mbi_pkt_cnt: %u\n"
+		           "latched_fifo_error: 0x%08x\n"
+		           "latched_tx_error: 0x%08x\n"
+		           "latched_rx_error: 0x%08x\n"
+		           "latched_bwm_check: 0x%08x\n"
+		           "rx_mbi_header_overruns: %u\n"
+		           "rx_mbi_payload_overruns: %u\n"
+		           "mbi_transient_overruns: %u\n"
+		           "mbi_recovery_requested: %u\n"
+		           "mbi_recovery_suppressed: %u\n"
+		           "mbi_soft_resets: %u\n"
+		           "mbi_soft_reset_successes: %u\n"
+		           "mbi_soft_reset_fallbacks: %u\n"
+		           "mac_restarts: %u\n"
+		           "mbi_stop_timeouts: %u\n"
+		           "last_mbi_stop_timeout_raw: 0x%08x\n",
 		           airoha_xgpon_read(xpon, AIROHA_XGPON_INT_STATUS),
 		           airoha_xgpon_read(xpon, AIROHA_XGPON_INT_ENABLE),
 		           airoha_xgpon_read(xpon, AIROHA_XGPON_FIFO_ERR_STS),
@@ -509,7 +527,47 @@ static int pon_mac_debug_show(struct seq_file *m, void *unused)
 		           airoha_xgpon_read(xpon, AIROHA_XGPON_RX_ERR_STS),
 		           airoha_xgpon_read(xpon, AIROHA_XGPON_DBG_BWM_CHK_CTRL),
 		           airoha_xgpon_read(xpon, AIROHA_XGPON_DBG_BWM_CHK_STS),
-		           airoha_xgpon_read(xpon, AIROHA_XGPON_MBI_MPI_STOP));
+		           airoha_xgpon_read(xpon,
+		                             AIROHA_XGPON_DBG_TX_ALIGN_FIFO_STS),
+		           airoha_xgpon_read(xpon, AIROHA_XGPON_MBI_MPI_STOP),
+		           airoha_xgpon_read(xpon, AIROHA_XGPON_RX_XGEM_CNT),
+		           airoha_xgpon_read(xpon, AIROHA_XGPON_RX_MBI_PKT_CNT),
+		           READ_ONCE(xpon->stats.latched_fifo_error),
+		           READ_ONCE(xpon->stats.latched_tx_error),
+		           READ_ONCE(xpon->stats.latched_rx_error),
+		           READ_ONCE(xpon->stats.latched_bwm_check),
+		           xpon->stats.rx_mbi_header_overrun_irq_count,
+		           xpon->stats.rx_mbi_payload_overrun_irq_count,
+		           xpon->stats.mbi_transient_overrun_count,
+		           xpon->stats.mbi_recovery_requested_count,
+		           xpon->stats.mbi_recovery_suppressed_count,
+		           xpon->stats.mbi_soft_reset_count,
+		           xpon->stats.mbi_soft_reset_success_count,
+		           xpon->stats.mbi_soft_reset_fallback_count,
+		           xpon->stats.mac_restart_count,
+		           xpon->stats.mbi_stop_timeout_count,
+		           READ_ONCE(xpon->stats.last_mbi_stop_timeout_raw));
+		if (smp_load_acquire(&xpon->stats.first_mbi_overrun_recorded))
+			seq_printf(
+				m,
+				"first_mbi_overrun_age_ms: %u\n"
+				"first_mbi_overrun_fifo_error: 0x%08x\n"
+				"first_mbi_overrun_tx_error: 0x%08x\n"
+				"first_mbi_overrun_rx_error: 0x%08x\n"
+				"first_mbi_overrun_bwm_check: 0x%08x\n"
+				"first_mbi_overrun_tx_align_fifo: 0x%08x\n"
+				"first_mbi_overrun_xgem_rx: %u\n"
+				"first_mbi_overrun_mbi_rx_pkt: %u\n",
+				jiffies_to_msecs(
+					jiffies -
+					xpon->stats.first_mbi_overrun_jiffies),
+				xpon->stats.first_mbi_overrun_fifo_error,
+				xpon->stats.first_mbi_overrun_tx_error,
+				xpon->stats.first_mbi_overrun_rx_error,
+				xpon->stats.first_mbi_overrun_bwm_check,
+				xpon->stats.first_mbi_overrun_tx_align_fifo,
+				xpon->stats.first_mbi_overrun_xgem_rx,
+				xpon->stats.first_mbi_overrun_mbi_rx_pkt);
 	}
 out:
 	mutex_unlock(&xpon->state_lock);
