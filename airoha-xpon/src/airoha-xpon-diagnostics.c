@@ -680,7 +680,7 @@ static ssize_t pon_recover_tx_write(struct file *file,
 	else
 		return -EINVAL;
 
-	mod_delayed_work(system_wq, &xpon->link_work, 0);
+	mod_delayed_work(system_percpu_wq, &xpon->link_work, 0);
 	return count;
 }
 
