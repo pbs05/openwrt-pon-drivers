@@ -37,7 +37,7 @@ static const struct airoha_xpon_mode_info airoha_xpon_modes[] = {
 		.name = "epon-1g",
 		.frontend_mode = AIROHA_PON_FRONTEND_MODE_EPON_1G,
 		.control_protocol = AIROHA_XPON_CONTROL_OAM,
-		.mac_supported = true,
+		/* Temporarily disabled on AN7581 to avoid GEPON PHY / 1G PCS bring-up reboot. */
 	},
 	{
 		.mode = AIROHA_XPON_MODE_EPON_10G_1G,
@@ -191,6 +191,12 @@ int airoha_xpon_set_mode_locked(struct airoha_xpon *xpon,
 	next = airoha_xpon_mode_info(mode);
 	if (!next)
 		return -EINVAL;
+	if (!next->mac_supported) {
+		dev_warn(xpon->dev,
+		         "PON line mode %s is not supported by this driver build\n",
+		         next->name);
+		return -EOPNOTSUPP;
+	}
 	if (mode == xpon->configured_mode)
 		return 0;
 	xpon->configured_mode = mode;
