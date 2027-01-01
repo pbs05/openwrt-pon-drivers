@@ -241,9 +241,9 @@ irqreturn_t airoha_xpon_xgpon_phy_irq(struct airoha_xpon *xpon)
 
 	if (events &
 	    (AIROHA_XGPON_PHY_INT_RX_LOS | AIROHA_XGPON_PHY_INT_RX_RDY))
-		mod_delayed_work(system_wq, &xpon->link_work, 0);
+		mod_delayed_work(system_percpu_wq, &xpon->link_work, 0);
 	else
-		queue_delayed_work(system_wq, &xpon->link_work, 0);
+		queue_delayed_work(system_percpu_wq, &xpon->link_work, 0);
 	return IRQ_HANDLED;
 }
 
@@ -335,7 +335,7 @@ irqreturn_t airoha_xpon_xgpon_irq(struct airoha_xpon *xpon)
 		    (tx_error & AIROHA_XGPON_TX_ERR_LATE_START)) {
 			xpon->stats.tx_late_error_count++;
 			atomic_set(&xpon->tx_resync_pending, 1);
-			mod_delayed_work(system_wq, &xpon->link_work, 0);
+			mod_delayed_work(system_percpu_wq, &xpon->link_work, 0);
 		}
 
 		if (rx_mbi_threshold &&
@@ -350,7 +350,7 @@ irqreturn_t airoha_xpon_xgpon_irq(struct airoha_xpon *xpon)
 			"PLOAMd FIFO drain reached the per-IRQ safety limit\n");
 	if (atomic_read(&xpon->mac_restart_pending) ||
 	    atomic_read(&xpon->data_path_retry_pending))
-		mod_delayed_work(system_wq, &xpon->link_work, 0);
+		mod_delayed_work(system_percpu_wq, &xpon->link_work, 0);
 
 	return IRQ_HANDLED;
 }

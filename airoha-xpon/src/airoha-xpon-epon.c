@@ -973,7 +973,7 @@ irqreturn_t airoha_xpon_epon_irq(struct airoha_xpon *xpon)
 			if (xpon->epon.registered_timeout_streak >=
 			    AIROHA_EPON_TX_WEDGE_TIMEOUTS) {
 				xpon->epon.frontend_reset_pending = true;
-				mod_delayed_work(system_wq, &xpon->link_work, 0);
+				mod_delayed_work(system_percpu_wq, &xpon->link_work, 0);
 			}
 		} else {
 			xpon->epon.registered_timeout_streak = 0;
@@ -997,7 +997,7 @@ irqreturn_t airoha_xpon_epon_irq(struct airoha_xpon *xpon)
 				         "EPON discovery wedged: %u unanswered Register Requests, no MPCP message from the OLT; re-arming the burst path\n",
 				         silent);
 				xpon->epon.frontend_reset_pending = true;
-				mod_delayed_work(system_wq, &xpon->link_work, 0);
+				mod_delayed_work(system_percpu_wq, &xpon->link_work, 0);
 			}
 		}
 		dev_warn_ratelimited(
@@ -1074,9 +1074,9 @@ irqreturn_t airoha_xpon_epon_phy_irq(struct airoha_xpon *xpon)
 		xpon->stats.phy_los_count++;
 	if (events & (AIROHA_XEPON_PCS_INT_LASER_LOSS |
 	              AIROHA_XEPON_PCS_INT_NO_LASER_LOSS))
-		mod_delayed_work(system_wq, &xpon->link_work, 0);
+		mod_delayed_work(system_percpu_wq, &xpon->link_work, 0);
 	else
-		queue_delayed_work(system_wq, &xpon->link_work, 0);
+		queue_delayed_work(system_percpu_wq, &xpon->link_work, 0);
 
 	return IRQ_HANDLED;
 }

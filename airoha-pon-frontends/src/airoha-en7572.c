@@ -1139,11 +1139,11 @@ static int en7572_set_tx_enable(struct airoha_pon_frontend *frontend,
 			/* A fresh gate starts dark until the analog path reports in. */
 			en->gate_opened = jiffies;
 			WRITE_ONCE(en->tx_ready_state, false);
-			mod_delayed_work(system_wq, &en->ready_work, 0);
+			mod_delayed_work(system_percpu_wq, &en->ready_work, 0);
 			/* Sample the burst path while it is supposed to be alive. */
 			en->sample_shot = 0;
 			mod_delayed_work(
-				system_wq, &en->sample_work,
+				system_percpu_wq, &en->sample_work,
 				msecs_to_jiffies(en7572_sample_ms[0]));
 		}
 	} else {
